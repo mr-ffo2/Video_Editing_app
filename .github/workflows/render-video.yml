@@ -28,6 +28,7 @@ permissions:
 jobs:
   render:
     runs-on: ubuntu-latest
+    environment: "video editing"
     timeout-minutes: 60
 
     env:
