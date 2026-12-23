@@ -168,8 +168,26 @@ async function prepare() {
           const fileName = `popup-svg-${i}.svg`;
           const localPath = path.join(assetsDir, fileName);
           fs.writeFileSync(localPath, svgText, "utf-8");
+
+          // Strict XML validation via built-in python3 ElementTree (catches unclosed tags, duplicate attrs, bad entities)
+          try {
+            const { execFileSync } = await import("node:child_process");
+            execFileSync("python3", ["-c", "import xml.etree.ElementTree as ET, sys; ET.parse(sys.argv[1])", localPath], {
+              stdio: "pipe",
+            });
+          } catch (xmlErr) {
+            const detail =
+              xmlErr && typeof xmlErr === "object" && "stderr" in xmlErr
+                ? String(xmlErr.stderr || "").trim()
+                : String(xmlErr);
+            console.warn(`Disabling invalid XML SVG popup[${i}] (${popup.fileName || popup.id}): ${detail}`);
+            fs.rmSync(localPath, { force: true });
+            popup.enabled = false;
+            continue;
+          }
+
           popup.src = `gh-assets/${fileName}`;
-          console.log(`Sanitized inline SVG popup[${i}] -> ${localPath} (${svgText.length} chars)`);
+          console.log(`Validated inline SVG popup[${i}] -> ${localPath} (${svgText.length} chars)`);
         } catch (svgErr) {
           console.warn(`Disabling unreadable SVG popup[${i}]:`, svgErr instanceof Error ? svgErr.message : String(svgErr));
           popup.enabled = false;

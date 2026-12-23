@@ -102,6 +102,10 @@ const SingleMediaPopup: React.FC<SingleMediaPopupProps> = ({
 
   const resolvedSrc = resolveAssetSrc(popup.src);
 
+  const isSvgAsset =
+    resolvedSrc.startsWith("data:image/svg+xml") ||
+    /\.svg(\?|$)/i.test(resolvedSrc);
+
   const mediaElement =
     popup.kind === "video" ? (
       <OffthreadVideo
@@ -113,13 +117,25 @@ const SingleMediaPopup: React.FC<SingleMediaPopupProps> = ({
           objectFit: "cover",
         }}
       />
+    ) : isSvgAsset ? (
+      // Plain <img> avoids Remotion's delayRender hang if an AI-generated SVG has malformed XML
+      // eslint-disable-next-line @remotion/warn-native-media-tag
+      <img
+        src={resolvedSrc}
+        alt={popup.caption || popup.fileName || "Overlay"}
+        onError={(e) => {
+          e.currentTarget.style.display = "none";
+        }}
+        style={{
+          width: "100%",
+          height: "100%",
+          objectFit: "cover",
+        }}
+      />
     ) : (
       <Img
         src={resolvedSrc}
-        pauseWhenLoading={false}
-        onError={() => {
-          // Swallow broken popup image errors so a single bad asset never cancels a long video render
-        }}
+        maxRetries={1}
         style={{
           width: "100%",
           height: "100%",
