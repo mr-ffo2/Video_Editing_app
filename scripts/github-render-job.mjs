@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
-const action = process.argv[2]; // "prepare" | "complete" | "fail" | "status"
+const action = process.argv[2]; // "prepare" | "complete" | "fail"
 
 const region = process.env.REMOTION_AWS_REGION || process.env.AWS_REGION || "af-south-1";
 const bucket = process.env.REMOTION_BUCKET_NAME || "";
@@ -46,11 +46,6 @@ async function writeStatus(payload) {
   );
 }
 
-async function signReadUrl(key) {
-  const cmd = new GetObjectCommand({ Bucket: bucket, Key: key });
-  return getSignedUrl(s3, cmd, { expiresIn: 21600 }); // 6 hours
-}
-
 async function streamToString(stream) {
   const chunks = [];
   for await (const chunk of stream) {
@@ -59,11 +54,29 @@ async function streamToString(stream) {
   return Buffer.concat(chunks).toString("utf-8");
 }
 
+function sanitizeAssetName(key, fallback) {
+  const base = path.basename(key || fallback).replace(/[^a-zA-Z0-9._-]/g, "_");
+  return base || fallback;
+}
+
+async function downloadS3ToLocalFile(s3Key, localAbsPath) {
+  fs.mkdirSync(path.dirname(localAbsPath), { recursive: true });
+  const obj = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: s3Key }));
+  await pipeline(obj.Body, fs.createWriteStream(localAbsPath));
+  const stats = fs.statSync(localAbsPath);
+  const mb = (stats.size / (1024 * 1024)).toFixed(2);
+  console.log(`Downloaded s3://${bucket}/${s3Key} -> ${localAbsPath} (${mb} MB)`);
+}
+
 async function prepare() {
   if (!propsS3Key) {
     throw new Error("Missing PROPS_S3_KEY.");
   }
-  await writeStatus({ status: "rendering", progress: 10, message: "Downloading edit plan & refreshing media URLs..." });
+  await writeStatus({
+    status: "rendering",
+    progress: 10,
+    message: "Downloading video & edit assets from S3 to runner disk...",
+  });
 
   const obj = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: propsS3Key }));
   const rawJson = await streamToString(obj.Body);
@@ -71,23 +84,65 @@ async function prepare() {
 
   const inputProps = parsed.inputProps || parsed;
   const videoS3Key = parsed.videoS3Key || "";
+  const assetsDir = path.resolve("public/gh-assets");
+  fs.mkdirSync(assetsDir, { recursive: true });
 
+  // Download main video locally once so Remotion reads from disk (0ms latency, no proxy timeout)
   if (videoS3Key && videoS3Key.startsWith("uploads/")) {
-    inputProps.videoSrc = await signReadUrl(videoS3Key);
-  }
-
-  if (inputProps.aiEditPlan && Array.isArray(inputProps.aiEditPlan.mediaPopups)) {
-    for (const popup of inputProps.aiEditPlan.mediaPopups) {
-      if (popup && typeof popup.s3Key === "string" && popup.s3Key.startsWith("uploads/")) {
-        popup.src = await signReadUrl(popup.s3Key);
+    const fileName = sanitizeAssetName(videoS3Key, "main-video.mp4");
+    const localPath = path.join(assetsDir, fileName);
+    await downloadS3ToLocalFile(videoS3Key, localPath);
+    inputProps.videoSrc = `gh-assets/${fileName}`;
+  } else if (
+    typeof inputProps.videoSrc === "string" &&
+    inputProps.videoSrc.includes(".amazonaws.com/uploads/")
+  ) {
+    // Fallback: extract key from presigned S3 URL if videoS3Key wasn't passed
+    const match = inputProps.videoSrc.match(/\.amazonaws\.com\/([^?]+)/);
+    if (match && match[1]) {
+      const extractedKey = decodeURIComponent(match[1]);
+      if (extractedKey.startsWith("uploads/")) {
+        const fileName = sanitizeAssetName(extractedKey, "main-video.mp4");
+        const localPath = path.join(assetsDir, fileName);
+        await downloadS3ToLocalFile(extractedKey, localPath);
+        inputProps.videoSrc = `gh-assets/${fileName}`;
       }
     }
   }
 
+  // Download all popup media assets locally once
+  if (inputProps.aiEditPlan && Array.isArray(inputProps.aiEditPlan.mediaPopups)) {
+    const downloadedKeys = new Map();
+    for (let i = 0; i < inputProps.aiEditPlan.mediaPopups.length; i++) {
+      const popup = inputProps.aiEditPlan.mediaPopups[i];
+      if (!popup || typeof popup.s3Key !== "string" || !popup.s3Key.startsWith("uploads/")) {
+        continue;
+      }
+      if (downloadedKeys.has(popup.s3Key)) {
+        popup.src = downloadedKeys.get(popup.s3Key);
+        continue;
+      }
+      const fileName = `popup-${i}-${sanitizeAssetName(popup.s3Key, `asset-${i}`)}`;
+      const localPath = path.join(assetsDir, fileName);
+      await downloadS3ToLocalFile(popup.s3Key, localPath);
+      const localRel = `gh-assets/${fileName}`;
+      downloadedKeys.set(popup.s3Key, localRel);
+      popup.src = localRel;
+    }
+  }
+
   fs.mkdirSync(path.resolve("tmp-render"), { recursive: true });
-  fs.writeFileSync(path.resolve("tmp-render/props.resolved.json"), JSON.stringify(inputProps), "utf-8");
-  await writeStatus({ status: "rendering", progress: 25, message: "Rendering 1080p MP4 on GitHub Actions runner..." });
-  console.log("Prepared tmp-render/props.resolved.json successfully.");
+  fs.writeFileSync(
+    path.resolve("tmp-render/props.resolved.json"),
+    JSON.stringify(inputProps),
+    "utf-8"
+  );
+  await writeStatus({
+    status: "rendering",
+    progress: 25,
+    message: "Rendering 1080p MP4 from local runner disk...",
+  });
+  console.log("Prepared tmp-render/props.resolved.json with local assets.");
 }
 
 async function complete() {
@@ -96,15 +151,16 @@ async function complete() {
     throw new Error(`Rendered MP4 not found at ${filePath}`);
   }
   const s3Key = `renders/jobs/${jobId}/${outputFileName}`;
-  const fileBuffer = fs.readFileSync(filePath);
-  const fileSizeMb = Number((fileBuffer.length / (1024 * 1024)).toFixed(2));
+  const stats = fs.statSync(filePath);
+  const fileSizeMb = Number((stats.size / (1024 * 1024)).toFixed(2));
 
   await s3.send(
     new PutObjectCommand({
       Bucket: bucket,
       Key: s3Key,
       ContentType: "video/mp4",
-      Body: fileBuffer,
+      ContentLength: stats.size,
+      Body: fs.createReadStream(filePath),
     })
   );
 

@@ -76,6 +76,8 @@ jobs:
             --codec=h264 \
             --x264-preset=veryfast \
             --jpeg-quality=80 \
+            --timeout=180000 \
+            --offthreadvideo-cache-size-in-bytes=536870912 \
             --concurrency=100%
 
       - name: Upload MP4 to S3 & mark job complete
