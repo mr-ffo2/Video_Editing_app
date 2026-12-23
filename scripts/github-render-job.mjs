@@ -110,24 +110,71 @@ async function prepare() {
     }
   }
 
-  // Download all popup media assets locally once
+  // Download all popup media assets locally once & sanitize any inline SVG data URIs
   if (inputProps.aiEditPlan && Array.isArray(inputProps.aiEditPlan.mediaPopups)) {
     const downloadedKeys = new Map();
     for (let i = 0; i < inputProps.aiEditPlan.mediaPopups.length; i++) {
       const popup = inputProps.aiEditPlan.mediaPopups[i];
-      if (!popup || typeof popup.s3Key !== "string" || !popup.s3Key.startsWith("uploads/")) {
+      if (!popup || popup.enabled === false) continue;
+
+      if (typeof popup.s3Key === "string" && popup.s3Key.startsWith("uploads/")) {
+        if (downloadedKeys.has(popup.s3Key)) {
+          popup.src = downloadedKeys.get(popup.s3Key);
+          continue;
+        }
+        const fileName = `popup-${i}-${sanitizeAssetName(popup.s3Key, `asset-${i}`)}`;
+        const localPath = path.join(assetsDir, fileName);
+        await downloadS3ToLocalFile(popup.s3Key, localPath);
+        const localRel = `gh-assets/${fileName}`;
+        downloadedKeys.set(popup.s3Key, localRel);
+        popup.src = localRel;
         continue;
       }
-      if (downloadedKeys.has(popup.s3Key)) {
-        popup.src = downloadedKeys.get(popup.s3Key);
-        continue;
+
+      // Sanitize inline AI-generated SVG data URIs so Chromium never fails with EncodingError
+      if (typeof popup.src === "string" && popup.src.startsWith("data:image/svg+xml")) {
+        try {
+          let svgText = "";
+          if (popup.src.includes(";base64,")) {
+            const b64 = popup.src.split(";base64,")[1] || "";
+            svgText = Buffer.from(b64, "base64").toString("utf-8");
+          } else if (popup.src.includes(",")) {
+            svgText = decodeURIComponent(popup.src.split(",").slice(1).join(","));
+          }
+
+          // Clean common AI XML mistakes: bare '&', missing xmlns, stray control chars
+          svgText = svgText
+            .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "")
+            .replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)/g, "&amp;")
+            .trim();
+
+          if (!svgText.toLowerCase().includes("<svg") || !svgText.toLowerCase().includes("</svg>")) {
+            console.warn(`Disabling malformed SVG popup[${i}] (${popup.fileName || popup.id}): missing <svg> root.`);
+            popup.enabled = false;
+            continue;
+          }
+
+          if (!/\bxmlns\s*=\s*["']http:\/\/www\.w3\.org\/2000\/svg["']/i.test(svgText)) {
+            svgText = svgText.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+          }
+
+          // Verify balanced tags heuristically: reject obvious raw HTML/markdown leak
+          if (svgText.includes("```")) {
+            console.warn(`Disabling malformed SVG popup[${i}] (${popup.fileName || popup.id}): contains markdown fence.`);
+            popup.enabled = false;
+            continue;
+          }
+
+          const fileName = `popup-svg-${i}.svg`;
+          const localPath = path.join(assetsDir, fileName);
+          fs.writeFileSync(localPath, svgText, "utf-8");
+          popup.src = `gh-assets/${fileName}`;
+          console.log(`Sanitized inline SVG popup[${i}] -> ${localPath} (${svgText.length} chars)`);
+        } catch (svgErr) {
+          console.warn(`Disabling unreadable SVG popup[${i}]:`, svgErr instanceof Error ? svgErr.message : String(svgErr));
+          popup.enabled = false;
+        }
       }
-      const fileName = `popup-${i}-${sanitizeAssetName(popup.s3Key, `asset-${i}`)}`;
-      const localPath = path.join(assetsDir, fileName);
-      await downloadS3ToLocalFile(popup.s3Key, localPath);
-      const localRel = `gh-assets/${fileName}`;
-      downloadedKeys.set(popup.s3Key, localRel);
-      popup.src = localRel;
     }
   }
 

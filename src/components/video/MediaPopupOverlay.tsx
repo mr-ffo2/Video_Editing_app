@@ -116,6 +116,10 @@ const SingleMediaPopup: React.FC<SingleMediaPopupProps> = ({
     ) : (
       <Img
         src={resolvedSrc}
+        pauseWhenLoading={false}
+        onError={() => {
+          // Swallow broken popup image errors so a single bad asset never cancels a long video render
+        }}
         style={{
           width: "100%",
           height: "100%",
