@@ -29,7 +29,7 @@ jobs:
   render:
     runs-on: ubuntu-latest
     environment: "video editing"
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     env:
       REMOTION_AWS_ACCESS_KEY_ID: ${{ secrets.REMOTION_AWS_ACCESS_KEY_ID }}
@@ -46,10 +46,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: npm
 
       - name: Install dependencies
