@@ -52,7 +52,14 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm install --no-audit --no-fund
+
+      - name: Verify required AWS secrets are set
+        run: |
+          if [ -z "$REMOTION_AWS_ACCESS_KEY_ID" ] || [ -z "$REMOTION_AWS_SECRET_ACCESS_KEY" ] || [ -z "$REMOTION_BUCKET_NAME" ]; then
+            echo "::error::Missing GitHub Actions secrets! Add REMOTION_AWS_ACCESS_KEY_ID, REMOTION_AWS_SECRET_ACCESS_KEY, REMOTION_AWS_REGION, and REMOTION_BUCKET_NAME in Repo Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
 
       - name: Ensure Remotion headless browser
         run: npx remotion browser ensure
@@ -86,4 +93,7 @@ jobs:
         if: failure()
         env:
           ERROR_MESSAGE: "GitHub Actions render failed. Open the workflow run logs for details."
-        run: node scripts/github-render-job.mjs fail
+        run: |
+          if [ -d node_modules/@aws-sdk/client-s3 ] && [ -n "$REMOTION_AWS_ACCESS_KEY_ID" ] && [ -n "$REMOTION_BUCKET_NAME" ]; then
+            node scripts/github-render-job.mjs fail
+          fi
